@@ -58,16 +58,18 @@ struct ContentView: View {
                 .ignoresSafeArea()
             }
             .sheet(isPresented: $showManual) {
-                RowForm(title: "Pievienot manuāli", bin: "", article: "", quantity: "1") { bin, article, qty in
-                    store.addManual(bin: bin, article: article, quantity: qty)
+                RowForm(title: "Pievienot manuāli", bin: "", article: "", quantity: "1", parv: "") { bin, article, qty, parv in
+                    store.addManual(bin: bin, article: article, quantity: qty, parvQuantity: parv)
                 }
             }
             .sheet(item: $editingRow) { row in
-                RowForm(title: "Labot pozīciju", bin: row.bin, article: row.article, quantity: row.quantity) { bin, article, qty in
+                RowForm(title: "Labot pozīciju", bin: row.bin, article: row.article,
+                        quantity: row.quantity, parv: row.parvQuantity) { bin, article, qty, parv in
                     var updated = row
                     updated.bin = bin.uppercased()
                     updated.article = article
                     updated.quantity = qty
+                    updated.parvQuantity = parv
                     store.update(updated)
                 }
             }
@@ -105,9 +107,21 @@ struct ContentView: View {
             if let next = store.nextRow {
                 Text("NĀKAMAIS BINS").font(.caption).foregroundStyle(.secondary)
                 Text(next.bin).font(.system(size: 54, weight: .bold, design: .rounded))
-                Text("\(next.article)  ·  daudzums \(next.quantity)  ·  \(next.sheet)")
+                if next.quantity == "?" {
+                    Text("Paņemt: ? — daudzumu nenolasīja, pārbaudi lapā")
+                        .font(.title3.bold()).foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Text("Paņemt: \(next.quantity) gab.")
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                }
+                Text(next.article.isEmpty ? "Artikulu nenolasīja" : next.article)
+                    .font(.headline)
+                    .lineLimit(3).multilineTextAlignment(.center)
+                Text(next.parvQuantity.isEmpty
+                     ? "Lapa \(next.sheet)"
+                     : "Pārv.: \(next.parvQuantity)  ·  Lapa \(next.sheet)")
                     .font(.subheadline).foregroundStyle(.secondary)
-                    .lineLimit(2).multilineTextAlignment(.center)
                 Button {
                     store.markDone(next.id)
                 } label: {
@@ -194,13 +208,19 @@ struct ContentView: View {
                         .font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.bin).font(.headline.monospaced())
-                        Text(row.article.isEmpty ? "—" : row.article)
-                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        Text(row.article.isEmpty ? "Artikulu nenolasīja" : row.article)
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("×\(row.quantity)").font(.headline)
-                        Text(row.sheet).font(.caption).foregroundStyle(.secondary)
+                        Text("Paņemt ×\(row.quantity)")
+                            .font(.title3.bold())
+                            .foregroundStyle(row.quantity == "?" ? .orange : .primary)
+                        if !row.parvQuantity.isEmpty {
+                            Text("Pārv. \(row.parvQuantity)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("Lapa \(row.sheet)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .opacity(row.done ? 0.45 : 1)
@@ -289,7 +309,8 @@ struct RowForm: View {
     @State var bin: String
     @State var article: String
     @State var quantity: String
-    let onSave: (String, String, String) -> Void
+    @State var parv: String
+    let onSave: (String, String, String, String) -> Void
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
@@ -299,7 +320,9 @@ struct RowForm: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.characters)
                 TextField("Artikuls / nosaukums", text: $article)
-                TextField("Daudzums", text: $quantity)
+                TextField("Paņemt (Pas.)", text: $quantity)
+                    .keyboardType(.numberPad)
+                TextField("Pārv. (nav obligāts)", text: $parv)
                     .keyboardType(.numberPad)
             }
             .navigationTitle(title)
@@ -311,7 +334,8 @@ struct RowForm: View {
                     Button("Saglabāt") {
                         onSave(bin.trimmingCharacters(in: .whitespaces),
                                article,
-                               quantity.isEmpty ? "1" : quantity)
+                               quantity.isEmpty ? "1" : quantity,
+                               parv.trimmingCharacters(in: .whitespaces))
                         dismiss()
                     }
                     .disabled(bin.trimmingCharacters(in: .whitespaces).isEmpty)
