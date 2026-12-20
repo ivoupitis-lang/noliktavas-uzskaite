@@ -6,9 +6,39 @@ struct RowItem: Identifiable, Codable, Equatable {
     var id = UUID()
     var bin: String
     var article: String
+    /// "Pas." column — how many to take. "?" if OCR could not read it.
     var quantity: String
+    /// "Pārv." column — shown smaller, only as extra information.
+    var parvQuantity: String = ""
     var sheet: String
     var done: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, bin, article, quantity, parvQuantity, sheet, done
+    }
+
+    init(id: UUID = UUID(), bin: String, article: String, quantity: String,
+         parvQuantity: String = "", sheet: String, done: Bool = false) {
+        self.id = id
+        self.bin = bin
+        self.article = article
+        self.quantity = quantity
+        self.parvQuantity = parvQuantity
+        self.sheet = sheet
+        self.done = done
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        bin = try c.decode(String.self, forKey: .bin)
+        article = try c.decode(String.self, forKey: .article)
+        quantity = try c.decode(String.self, forKey: .quantity)
+        // Rows saved by the previous version have no Pārv. value.
+        parvQuantity = try c.decodeIfPresent(String.self, forKey: .parvQuantity) ?? ""
+        sheet = try c.decode(String.self, forKey: .sheet)
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+    }
 }
 
 struct SheetRecord: Identifiable, Codable, Equatable {
@@ -74,7 +104,9 @@ final class Store: ObservableObject {
     }
 
     static func fingerprint(code: String, rows: [RowItem]) -> String {
-        let parts = rows.map { "\($0.bin.uppercased())|\($0.article.uppercased())|\($0.quantity)" }.sorted()
+        let parts = rows.map {
+            "\($0.bin.uppercased())|\($0.article.uppercased())|\($0.quantity)|\($0.parvQuantity)"
+        }.sorted()
         return code.uppercased() + "#" + parts.joined(separator: ";")
     }
 
@@ -94,8 +126,9 @@ final class Store: ObservableObject {
         if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i] = row }
     }
 
-    func addManual(bin: String, article: String, quantity: String) {
-        rows.append(RowItem(bin: bin.uppercased(), article: article, quantity: quantity, sheet: "Manuāli"))
+    func addManual(bin: String, article: String, quantity: String, parvQuantity: String = "") {
+        rows.append(RowItem(bin: bin.uppercased(), article: article, quantity: quantity,
+                            parvQuantity: parvQuantity, sheet: "Manuāli"))
     }
 
     func clearAll() {
@@ -112,13 +145,29 @@ enum OCR {
         guard let cg = image.cgImage else { completion([]); return }
         let request = VNRecognizeTextRequest { req, _ in
             let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-            let sorted = observations.sorted {
-                if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.012 {
-                    return $0.boundingBox.midY > $1.boundingBox.midY
+            // Vision returns table cells as separate observations. Cluster
+            // them into visual rows by vertical centre, then order each row
+            // left to right, so the quantity columns stay in table order
+            // (Pas. before Pārv.) instead of interleaving between rows.
+            let byY = observations.sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+            var clusters: [[VNRecognizedTextObservation]] = []
+            for obs in byY {
+                if let last = clusters.last, let first = last.first {
+                    let centre = last.reduce(CGFloat(0)) { $0 + $1.boundingBox.midY } / CGFloat(last.count)
+                    let tolerance = max(CGFloat(0.009),
+                                        min(obs.boundingBox.height, first.boundingBox.height) * 0.7)
+                    if abs(obs.boundingBox.midY - centre) < tolerance {
+                        clusters[clusters.count - 1].append(obs)
+                        continue
+                    }
                 }
-                return $0.boundingBox.minX < $1.boundingBox.minX
+                clusters.append([obs])
             }
-            let texts = sorted.compactMap { $0.topCandidates(1).first?.string }
+            let texts = clusters.map { cluster in
+                cluster.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+                    .compactMap { $0.topCandidates(1).first?.string }
+                    .joined(separator: " ")
+            }.filter { !$0.isEmpty }
             DispatchQueue.main.async { completion(texts) }
         }
         request.recognitionLevel = .accurate
@@ -303,75 +352,172 @@ enum OCR {
     }
 
     private static func isDash(_ token: String) -> Bool {
-        ["—", "–", "-", "--"].contains(token)
+        !token.isEmpty && token.allSatisfy { "—–-".contains($0) }
     }
 
-    private static func quantityValue(_ token: String) -> String? {
-        guard token.count <= 4, token.allSatisfy({ $0.isNumber }),
-              let value = Int(token), value > 0 else { return nil }
+    /// A plausible "Pas."/"Pārv." value: 1...999 (decimals allowed), with
+    /// OCR digit look-alikes normalized (I/l/| = 1, 1O = 10, 1I = 11).
+    /// Long numbers are article/position/sheet codes, never a quantity,
+    /// so e.g. 8100 merged from neighbouring columns is rejected instead
+    /// of being shown as "take 8100".
+    private static func quantityValue(_ rawToken: String) -> String? {
+        let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:()[]"))
+        if ["I", "l", "|", "!", "i"].contains(token) { return "1" }
+        guard !token.isEmpty, token.count <= 6 else { return nil }
+        // Decimal quantity, e.g. 2.5 — but not an article code like 20002.10.
+        if token.contains(".") || token.contains(",") {
+            let parts = token.replacingOccurrences(of: ",", with: ".")
+                .split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[0].count <= 3, parts[1].count <= 2,
+                  parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isNumber } }),
+                  let value = Double(parts.joined(separator: ".")), value > 0, value <= 999
+            else { return nil }
+            return parts.joined(separator: ".")
+        }
+        guard token.contains(where: { $0.isNumber }) else { return nil }
+        var digits = ""
+        for ch in token {
+            if ch.isNumber {
+                digits.append(ch)
+            } else if let mapped = digitForLetter[Character(ch.uppercased())] {
+                digits.append(mapped)
+            } else {
+                return nil
+            }
+        }
+        guard digits.count <= 3, let value = Int(digits), value > 0 else { return nil }
         return String(value)
     }
 
-    /// Extracts article and quantity from the tokens after a Bin.
-    /// Article codes look like 11-20002.10, followed by the name and then
-    /// the ordered quantity column, e.g. "11-20002.10 TAPSKRŪVE 1 — — 3"
-    /// gives article "11-20002.10 TAPSKRŪVE", quantity "1".
-    private static func parseSegment(_ tokens: [String])
-        -> (article: String, quantity: String, quantityFound: Bool) {
-        let joined = tokens.joined(separator: " ")
-        let ns = joined as NSString
-        if let match = articleRegex.firstMatch(in: joined, range: NSRange(location: 0, length: ns.length)) {
-            let codeRaw = ns.substring(with: match.range)
-            let code = codeRaw.replacingOccurrences(of: ",", with: ".")
-            let codeIndex = tokens.firstIndex(where: { $0.contains(codeRaw) }) ?? 0
-            var nameWords: [String] = []
-            var nameDone = false
-            var quantity = "1"
-            var quantityFound = false
-            for token in tokens.dropFirst(codeIndex + 1) {
-                if let value = quantityValue(token) {
-                    quantity = value
-                    quantityFound = true
-                    break
-                }
-                if isDash(token) {
-                    nameDone = true
-                    continue
-                }
-                if !nameDone, token.contains(where: { $0.isLetter }) {
-                    nameWords.append(token.trimmingCharacters(
-                        in: CharacterSet(charactersIn: ".,;:()[]|")))
-                }
-            }
-            let article = ([code] + nameWords.filter { !$0.isEmpty }).joined(separator: " ")
-            return (article, quantity, quantityFound)
+    /// Article code token: 11-20002.10, 112781, MT112781, ADN12249, LX1031.
+    private static func isCodeToken(_ token: String) -> Bool {
+        let ns = token as NSString
+        if articleRegex.firstMatch(in: token, range: NSRange(location: 0, length: ns.length)) != nil {
+            return true
         }
-
-        var toks = tokens.filter { !isDash($0) }
-        // Drop a leading position number like 000010.
-        if let first = toks.first, first.count == 6, first.hasPrefix("0"),
-           first.allSatisfy({ $0.isNumber }) {
-            toks.removeFirst()
+        let hasDigit = token.contains(where: { $0.isNumber })
+        let hasLetter = token.contains(where: { $0.isLetter })
+        if hasDigit && hasLetter { return token.count >= 4 }
+        if hasDigit && !hasLetter {
+            // Pure number: a code only when long; short ones are quantities.
+            return token.filter { $0.isNumber }.count >= 4
         }
-        if let qi = toks.firstIndex(where: { quantityValue($0) != nil }) {
-            let quantity = quantityValue(toks[qi]) ?? "1"
-            let articleTokens = qi == 0 ? Array(toks.dropFirst()) : Array(toks[..<qi])
-            let article = articleTokens
-                .filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
-                .joined(separator: " ")
-            return (article, quantity, true)
-        }
-        let article = toks
-            .filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
-            .joined(separator: " ")
-        return (article, "1", false)
+        return false
     }
 
-    private static func isArticleCodeOnly(_ article: String) -> Bool {
-        let ns = article as NSString
-        guard let match = articleRegex.firstMatch(
-            in: article, range: NSRange(location: 0, length: ns.length)) else { return false }
-        return match.range.location == 0 && match.range.length == ns.length
+    /// Splits dashes glued to neighbours by OCR: "1—" -> ["1", "—"].
+    private static func splitDashes(_ tokens: [String]) -> [String] {
+        var out: [String] = []
+        for token in tokens {
+            var current = ""
+            for ch in token {
+                if ch == "—" || ch == "–" {
+                    if !current.isEmpty { out.append(current); current = "" }
+                    out.append("—")
+                } else {
+                    current.append(ch)
+                }
+            }
+            if !current.isEmpty { out.append(current) }
+        }
+        return out
+    }
+
+    private struct Parsed {
+        var article: String
+        var quantity: String        // Pas. — "?" when unreadable
+        var parv: String            // Pārv. — "" when absent
+        var quantityFound: Bool
+        var fromDashPattern: Bool
+        var needsMore: Bool         // article/name/quantity may be on next line
+    }
+
+    /// Extracts article, name and quantities from the tokens after a Bin.
+    /// Table columns: Artikuls | Nosaukums | Pas. | Nol.01 | Piez. | Nol. | Pārv.
+    /// Examples:
+    ///   "11-20002.10 TAPSKRŪVE 1 — — 3"  -> article full, Pas. 1, Pārv. 3
+    ///   "10-20020.10 KNIEDE — — 11"      -> Pas. unreadable "?", Pārv. 11
+    ///     (the number after the dashes is Pārv., never shown as "take")
+    ///   "112781 MT112781 8100"            -> Pas. "?" (8100 is not a quantity)
+    private static func parseSegment(_ rawTokens: [String]) -> Parsed {
+        var tokens = splitDashes(rawTokens)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ";:()[]|")) }
+            .filter { !$0.isEmpty }
+        // Drop a leading position number like 000010 if it ended up here.
+        if let first = tokens.first, first.count == 6, first.hasPrefix("0"),
+           first.allSatisfy({ $0.isNumber }) {
+            tokens.removeFirst()
+        }
+        guard !tokens.isEmpty else {
+            return Parsed(article: "", quantity: "?", parv: "",
+                          quantityFound: false, fromDashPattern: false, needsMore: true)
+        }
+
+        var pas: String?
+        var parv = ""
+        var zoneStart = tokens.count
+        var fromDashPattern = false
+        let dashIndices = tokens.indices.filter { isDash(tokens[$0]) }
+
+        if let firstDash = dashIndices.first, let lastDash = dashIndices.last {
+            fromDashPattern = true
+            // Pas. sits immediately before the empty Nol.01/Piez. dashes.
+            if firstDash >= 2, let value = quantityValue(tokens[firstDash - 1]) {
+                pas = value
+                zoneStart = firstDash - 1
+            } else {
+                // No readable Pas. before the dashes: anything after them
+                // is Pārv., so "take" stays unknown instead of guessing.
+                zoneStart = firstDash
+            }
+            if lastDash + 1 < tokens.count {
+                for token in tokens[(lastDash + 1)...] {
+                    if let value = quantityValue(token) { parv = value }
+                }
+            }
+        } else {
+            // No dashes: quantities are the trailing numeric tail. A number
+            // inside the name (SKRŪVE 8 MM 2) is not the tail, so only the
+            // final run counts: first = Pas., last = Pārv.
+            var tailStart = tokens.count
+            while tailStart > 1, quantityValue(tokens[tailStart - 1]) != nil {
+                tailStart -= 1
+            }
+            if tailStart < tokens.count {
+                pas = quantityValue(tokens[tailStart])
+                zoneStart = tailStart
+                if tailStart + 1 < tokens.count, let last = tokens.last {
+                    parv = quantityValue(last) ?? ""
+                }
+            }
+        }
+
+        // Article code + full name: everything before the quantity zone,
+        // minus dashes and consecutive duplicates (ADN12249 ADN12249).
+        var parts: [String] = []
+        for token in tokens[..<zoneStart] where !isDash(token) {
+            let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:()[]"))
+            guard cleaned.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            // A long pure number after the article code is a merged
+            // quantity/sheet number (e.g. 8100), not part of the name.
+            if cleaned.count >= 4, cleaned.allSatisfy({ $0.isNumber }),
+               parts.contains(where: { isCodeToken($0) }) { continue }
+            if parts.last?.uppercased() == cleaned.uppercased() { continue }
+            parts.append(cleaned)
+        }
+        let article = parts.joined(separator: " ")
+        let codeOnly = !parts.isEmpty && parts.allSatisfy { isCodeToken($0) }
+        let needsMore = article.count < 4 || codeOnly || pas == nil
+        return Parsed(article: article, quantity: pas ?? "?", parv: parv,
+                      quantityFound: pas != nil, fromDashPattern: fromDashPattern,
+                      needsMore: needsMore)
+    }
+
+    private static func isFooterLine(_ tokens: [String]) -> Bool {
+        guard let first = tokens.first?.uppercased() else { return true }
+        return first.hasPrefix("PIEZ") || first.hasPrefix("PAGE")
+            || first.hasPrefix("ATLASES") || first.hasPrefix("POZ")
+            || first.hasPrefix("PIEG")
     }
 
     static func parse(lines: [String], sheet: String) -> [RowItem] {
@@ -382,33 +528,53 @@ enum OCR {
             for (hitIndex, hit) in hits.enumerated() {
                 let segmentEnd = hitIndex + 1 < hits.count ? hits[hitIndex + 1].start : tokens.count
                 var parsed = parseSegment(Array(tokens[hit.end..<segmentEnd]))
-                if parsed.article.isEmpty || isArticleCodeOnly(parsed.article) {
-                    // OCR may return table cells as separate lines: the article
-                    // code, name and quantity can be on the next lines.
+                if parsed.needsMore {
+                    // OCR may return table cells / wrapped names as separate
+                    // lines: article code, name or quantities can continue
+                    // on the next lines (until the next Bin row or footer).
                     var extra: [String] = []
                     for j in (index + 1)..<min(index + 4, lines.count) {
                         let nextTokens = lines[j]
                             .split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                        if !binHits(in: nextTokens).isEmpty { break }
+                        if !binHits(in: nextTokens).isEmpty || isFooterLine(nextTokens) { break }
+                        if let first = nextTokens.first, first.count == 6,
+                           first.hasPrefix("0"), first.allSatisfy({ $0.isNumber }) { break }
                         extra.append(contentsOf: nextTokens)
                     }
                     if !extra.isEmpty {
                         let extraParsed = parseSegment(extra)
-                        if parsed.article.isEmpty, !extraParsed.article.isEmpty {
-                            let quantity = parsed.quantityFound
-                                ? parsed.quantity : extraParsed.quantity
-                            let found = parsed.quantityFound || extraParsed.quantityFound
-                            parsed = (extraParsed.article, quantity, found)
-                        } else if isArticleCodeOnly(parsed.article),
-                                  !extraParsed.article.isEmpty,
-                                  !isArticleCodeOnly(extraParsed.article) {
-                            parsed = (parsed.article + " " + extraParsed.article,
-                                      parsed.quantity, parsed.quantityFound)
+                        if parsed.article.count < 4, extraParsed.article.count >= 4 {
+                            // e.g. main row only read "F"; the real article
+                            // code + name are on the following line.
+                            parsed.article = extraParsed.article
+                        } else if !extraParsed.article.isEmpty,
+                                  !parsed.article.uppercased()
+                                      .contains(extraParsed.article.uppercased()) {
+                            // Wrapped name / code second line: append it so
+                            // the full article + name is visible.
+                            let mainCodeOnly = parsed.article
+                                .split(separator: " ").allSatisfy { isCodeToken(String($0)) }
+                            if mainCodeOnly || parsed.article.isEmpty {
+                                parsed.article = [parsed.article, extraParsed.article]
+                                    .filter { !$0.isEmpty }.joined(separator: " ")
+                            }
                         }
+                        if !parsed.quantityFound {
+                            // Only take Pas. from the extra line when it has
+                            // the table dash pattern, or the main row gave no
+                            // Pārv. either — otherwise a stray number from a
+                            // wrapped name could become a wrong "take".
+                            if extraParsed.fromDashPattern || parsed.parv.isEmpty {
+                                parsed.quantity = extraParsed.quantity
+                                parsed.quantityFound = extraParsed.quantityFound
+                            }
+                        }
+                        if parsed.parv.isEmpty { parsed.parv = extraParsed.parv }
                     }
                 }
                 result.append(RowItem(bin: hit.bin, article: parsed.article,
-                                      quantity: parsed.quantity, sheet: sheet))
+                                      quantity: parsed.quantity,
+                                      parvQuantity: parsed.parv, sheet: sheet))
             }
         }
         return result
