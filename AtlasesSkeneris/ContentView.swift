@@ -1,3 +1,4 @@
+// Paņemt (Pas.) lieli, Pārv. mazāks — daudzums no Pas. kolonnas.
 import SwiftUI
 import VisionKit
 import PhotosUI
