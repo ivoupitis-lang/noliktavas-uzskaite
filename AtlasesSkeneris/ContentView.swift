@@ -1,0 +1,349 @@
+import SwiftUI
+import VisionKit
+import PhotosUI
+
+struct ContentView: View {
+    @EnvironmentObject var store: Store
+    @State private var showScanner = false
+    @State private var showManual = false
+    @State private var editingRow: RowItem?
+    @State private var search = ""
+    @State private var onlyRemaining = false
+    @State private var processing = false
+    @State private var message: String?
+    @State private var confirmClear = false
+    @State private var photoItems: [PhotosPickerItem] = []
+
+    private var visibleRows: [RowItem] {
+        store.sortedRows.filter { row in
+            if onlyRemaining && row.done { return false }
+            if search.isEmpty { return true }
+            let q = search.uppercased()
+            return row.bin.uppercased().contains(q)
+                || row.article.uppercased().contains(q)
+                || row.sheet.uppercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                header
+                controls
+                if store.rows.isEmpty {
+                    emptyState
+                } else {
+                    list
+                }
+            }
+            .navigationTitle("Atlases skeneris")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(role: .destructive) { confirmClear = true } label: {
+                        Label("Jauna kārta", systemImage: "trash")
+                    }
+                    .disabled(store.rows.isEmpty)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showManual = true } label: {
+                        Label("Pievienot", systemImage: "plus")
+                    }
+                }
+            }
+            .sheet(isPresented: $showScanner) {
+                DocumentScanner { images in
+                    showScanner = false
+                    process(images: images)
+                }
+                .ignoresSafeArea()
+            }
+            .sheet(isPresented: $showManual) {
+                RowForm(title: "Pievienot manuāli", bin: "", article: "", quantity: "1") { bin, article, qty in
+                    store.addManual(bin: bin, article: article, quantity: qty)
+                }
+            }
+            .sheet(item: $editingRow) { row in
+                RowForm(title: "Labot pozīciju", bin: row.bin, article: row.article, quantity: row.quantity) { bin, article, qty in
+                    var updated = row
+                    updated.bin = bin.uppercased()
+                    updated.article = article
+                    updated.quantity = qty
+                    store.update(updated)
+                }
+            }
+            .alert("Atlases skeneris", isPresented: Binding(
+                get: { message != nil },
+                set: { if !$0 { message = nil } }
+            )) {
+                Button("Labi", role: .cancel) { message = nil }
+            } message: {
+                Text(message ?? "")
+            }
+            .confirmationDialog("Sākt jaunu kārtu? Viss saraksts tiks notīrīts.",
+                                isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Notīrīt visu", role: .destructive) { store.clearAll() }
+                Button("Atcelt", role: .cancel) {}
+            }
+            .overlay {
+                if processing {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text("Nolasa lapas…").font(.headline)
+                        }
+                        .padding(24)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                }
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 6) {
+            if let next = store.nextRow {
+                Text("NĀKAMAIS BINS").font(.caption).foregroundStyle(.secondary)
+                Text(next.bin).font(.system(size: 54, weight: .bold, design: .rounded))
+                Text("\(next.article)  ·  daudzums \(next.quantity)  ·  \(next.sheet)")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                Button {
+                    store.markDone(next.id)
+                } label: {
+                    Label("Paņemts", systemImage: "checkmark.circle.fill")
+                        .font(.title3.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 4)
+            } else if !store.rows.isEmpty {
+                Text("Viss paņemts! 🎉").font(.title.bold())
+            }
+            if !store.rows.isEmpty {
+                ProgressView(value: Double(store.doneCount), total: Double(max(store.rows.count, 1)))
+                Text("\(store.doneCount) / \(store.rows.count) pozīcijas · \(store.sheets.count) lapas")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+    }
+
+    private var controls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    if VNDocumentCameraViewController.isSupported {
+                        showScanner = true
+                    } else {
+                        message = "Šajā ierīcē dokumentu skenēšana nav pieejama. Izmanto foto no galerijas."
+                    }
+                } label: {
+                    Label("Skenēt lapu", systemImage: "doc.viewfinder")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+
+                PhotosPicker(selection: $photoItems, maxSelectionCount: 100, matching: .images) {
+                    Label("Foto", systemImage: "photo.on.rectangle")
+                        .font(.headline)
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 6)
+                }
+                .buttonStyle(.bordered)
+                .onChange(of: photoItems) { items in
+                    guard !items.isEmpty else { return }
+                    loadPhotos(items)
+                    photoItems = []
+                }
+            }
+            HStack {
+                TextField("Meklēt pēc Bin vai artikula", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                Toggle("Atlikušās", isOn: $onlyRemaining)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "doc.viewfinder").font(.system(size: 56)).foregroundStyle(.secondary)
+            Text("Vēl nav nevienas lapas").font(.headline)
+            Text("Nospied “Skenēt lapu” un nofotografē atlases lapas — kaut vai 100. Pozīcijas pašas sakārtosies pēc Bin.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 32)
+            Spacer()
+        }
+    }
+
+    private var list: some View {
+        List {
+            ForEach(visibleRows) { row in
+                HStack(spacing: 12) {
+                    Image(systemName: row.done ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(row.done ? .green : .secondary)
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.bin).font(.headline.monospaced())
+                        Text(row.article.isEmpty ? "—" : row.article)
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("×\(row.quantity)").font(.headline)
+                        Text(row.sheet).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .opacity(row.done ? 0.45 : 1)
+                .contentShape(Rectangle())
+                .onTapGesture { store.toggleDone(row.id) }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) { store.delete(row.id) } label: {
+                        Label("Dzēst", systemImage: "trash")
+                    }
+                    Button { editingRow = row } label: {
+                        Label("Labot", systemImage: "pencil")
+                    }
+                    .tint(.orange)
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private func loadPhotos(_ items: [PhotosPickerItem]) {
+        processing = true
+        Task {
+            var images: [UIImage] = []
+            for item in items {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data) {
+                    images.append(image)
+                }
+            }
+            await MainActor.run { process(images: images) }
+        }
+    }
+
+    private func process(images: [UIImage]) {
+        guard !images.isEmpty else {
+            processing = false
+            return
+        }
+        processing = true
+        var index = 0
+        var addedTotal = 0
+        var duplicates = 0
+        var emptyPages = 0
+
+        func next() {
+            if index >= images.count {
+                processing = false
+                var parts: [String] = []
+                if addedTotal > 0 { parts.append("Pievienotas \(addedTotal) pozīcijas.") }
+                if duplicates > 0 { parts.append("\(duplicates) lapa(s) jau bija noskenēta(s) — izlaista(s).") }
+                if emptyPages > 0 { parts.append("\(emptyPages) lapā(s) neatrada nevienu Bin — pamēģini tuvāk un taisnāk.") }
+                if parts.isEmpty { parts.append("Neko nepievienoja.") }
+                message = parts.joined(separator: "\n")
+                return
+            }
+            let image = images[index]
+            index += 1
+            OCR.lines(in: image) { lines in
+                let code = OCR.sheetCode(from: lines)
+                let parsed = OCR.parse(lines: lines, sheet: code)
+                if parsed.isEmpty {
+                    emptyPages += 1
+                } else {
+                    let added = store.addSheet(code: code, newRows: parsed)
+                    if added < 0 { duplicates += 1 } else { addedTotal += added }
+                }
+                next()
+            }
+        }
+        next()
+    }
+}
+
+struct RowForm: View {
+    let title: String
+    @State var bin: String
+    @State var article: String
+    @State var quantity: String
+    let onSave: (String, String, String) -> Void
+    @Environment(\.dismiss) var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Bin (piem. A01H4)", text: $bin)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.characters)
+                TextField("Artikuls / nosaukums", text: $article)
+                TextField("Daudzums", text: $quantity)
+                    .keyboardType(.numberPad)
+            }
+            .navigationTitle(title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Atcelt") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Saglabāt") {
+                        onSave(bin.trimmingCharacters(in: .whitespaces),
+                               article,
+                               quantity.isEmpty ? "1" : quantity)
+                        dismiss()
+                    }
+                    .disabled(bin.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+struct DocumentScanner: UIViewControllerRepresentable {
+    let onFinish: ([UIImage]) -> Void
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let vc = VNDocumentCameraViewController()
+        vc.delegate = context.coordinator
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let onFinish: ([UIImage]) -> Void
+        init(onFinish: @escaping ([UIImage]) -> Void) { self.onFinish = onFinish }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController,
+                                          didFinishWith scan: VNDocumentCameraScan) {
+            var images: [UIImage] = []
+            for i in 0..<scan.pageCount {
+                images.append(scan.imageOfPage(at: i))
+            }
+            onFinish(images)
+        }
+
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+            onFinish([])
+        }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController,
+                                          didFailWithError error: Error) {
+            onFinish([])
+        }
+    }
+}
