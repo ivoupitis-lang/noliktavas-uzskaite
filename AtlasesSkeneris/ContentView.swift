@@ -244,6 +244,7 @@ struct ContentView: View {
         var addedTotal = 0
         var duplicates = 0
         var emptyPages = 0
+        var emptySample: [String] = []
 
         func next() {
             if index >= images.count {
@@ -251,7 +252,15 @@ struct ContentView: View {
                 var parts: [String] = []
                 if addedTotal > 0 { parts.append("Pievienotas \(addedTotal) pozīcijas.") }
                 if duplicates > 0 { parts.append("\(duplicates) lapa(s) jau bija noskenēta(s) — izlaista(s).") }
-                if emptyPages > 0 { parts.append("\(emptyPages) lapā(s) neatrada nevienu Bin — pamēģini tuvāk un taisnāk.") }
+                if emptyPages > 0 {
+                    parts.append("\(emptyPages) lapā(s) neatrada nevienu Bin — pamēģini tuvāk un taisnāk.")
+                    if emptySample.isEmpty {
+                        parts.append("OCR neko nenolasīja — foto varbūt pārāk tumšs vai izplūdis.")
+                    } else {
+                        let sample = String(emptySample.joined(separator: " | ").prefix(500))
+                        parts.append("Nolasītais teksts: \(sample)")
+                    }
+                }
                 if parts.isEmpty { parts.append("Neko nepievienoja.") }
                 message = parts.joined(separator: "\n")
                 return
@@ -263,6 +272,7 @@ struct ContentView: View {
                 let parsed = OCR.parse(lines: lines, sheet: code)
                 if parsed.isEmpty {
                     emptyPages += 1
+                    if emptySample.isEmpty { emptySample = lines }
                 } else {
                     let added = store.addSheet(code: code, newRows: parsed)
                     if added < 0 { duplicates += 1 } else { addedTotal += added }
@@ -285,7 +295,7 @@ struct RowForm: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Bin (piem. A01H4)", text: $bin)
+                TextField("Bin (piem. B11K42)", text: $bin)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.characters)
                 TextField("Artikuls / nosaukums", text: $article)
