@@ -448,25 +448,29 @@ enum OCR {
                                      boxes: [TokenBox]? = nil,
                                      binBand: ClosedRange<CGFloat>? = nil,
                                      pasX: CGFloat? = nil) -> [AnchoredHit] {
-        binHits(in: tokens).compactMap { hit in
+        var out: [AnchoredHit] = []
+        for hit in binHits(in: tokens) {
             if hit.start >= 1, let poz = pozValue(tokens[hit.start - 1]) {
-                return AnchoredHit(hit: hit, poz: poz)
+                out.append(AnchoredHit(hit: hit, poz: poz))
+                continue
             }
-            if let boxes, let binBand, let pasX,
-               hit.start < boxes.count,
-               binBand.contains(boxes[hit.start].midX) {
-                let hasPasQuantity = boxes.dropFirst(hit.end).contains { box in
-                    abs(box.midX - pasX) < 0.035
-                        && splitDashes([box.text]).contains {
-                            !isDash($0) && quantityValue($0) != nil
-                        }
-                }
-                if hasPasQuantity {
-                    return AnchoredHit(hit: hit, poz: nil)
+            guard let boxes = boxes, let binBand = binBand, let pasX = pasX,
+                  hit.start < boxes.count,
+                  binBand.contains(boxes[hit.start].midX) else { continue }
+            var hasPasQuantity = false
+            for box in boxes.dropFirst(hit.end) {
+                if abs(box.midX - pasX) >= 0.035 { continue }
+                for token in splitDashes([box.text]) {
+                    if !isDash(token) && quantityValue(token) != nil {
+                        hasPasQuantity = true
+                    }
                 }
             }
-            return nil
+            if hasPasQuantity {
+                out.append(AnchoredHit(hit: hit, poz: nil))
+            }
         }
+        return out
     }
 
     static func sheetCode(from lines: [String]) -> String {
@@ -773,10 +777,12 @@ enum OCR {
             let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             let anchored = anchoredHits(in: tokens)
             let hits: [BinHit] = !anchored.isEmpty
-                ? anchored.map(\.hit)
+                ? anchored.map { $0.hit }
                 : (anyPoz ? [] : binHits(in: tokens))
-            let pozByStart = Dictionary(uniqueKeysWithValues:
-                anchored.compactMap { a in a.poz.map { (a.hit.start, $0) } })
+            var pozByStart: [Int: String] = [:]
+            for entry in anchored {
+                if let poz = entry.poz { pozByStart[entry.hit.start] = poz }
+            }
             for (hitIndex, hit) in hits.enumerated() {
                 if let poz = pozByStart[hit.start] {
                     if seenPoz.contains(poz) { continue }
@@ -891,7 +897,7 @@ enum OCR {
         // code) to start a row. Name/article second-line codes sit in
         // later columns, outside this band.
         var binBand: ClosedRange<CGFloat>?
-        if let binsX, let artikulsX, artikulsX > binsX {
+        if let binsX = binsX, let artikulsX = artikulsX, artikulsX > binsX {
             binBand = (binsX - 0.045)...(artikulsX - 0.01)
         }
         guard let pasColumnX = pasX else {
