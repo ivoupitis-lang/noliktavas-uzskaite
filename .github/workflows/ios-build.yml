@@ -1,1 +1,66 @@
 
+name: Build Auto Skeneris IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [auto-skeneris]
+    paths:
+      - "AutoSkeneris/**"
+      - "project.yml"
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project AutoSkeneris.xcodeproj \
+            -scheme AutoSkeneris \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload AutoSkeneris-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r AutoSkeneris-unsigned.ipa Payload
+          ls -lh AutoSkeneris-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoSkeneris-unsigned-ipa
+          path: AutoSkeneris-unsigned.ipa
+
+      - name: Publish IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view auto-skeneris-ipa >/dev/null 2>&1 || \
+            gh release create auto-skeneris-ipa \
+              --title "Auto skeneris IPA" \
+              --notes "Neparakstīts IPA. Instalē caur SideStore vai LiveContainer."
+          gh release upload auto-skeneris-ipa AutoSkeneris-unsigned.ipa --clobber
