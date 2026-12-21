@@ -407,6 +407,68 @@ enum OCR {
         return hits
     }
 
+
+    /// Position code in the Poz. column: 000250, 000010. OCR look-alikes
+    /// (O=0, I/l=1) are normalized; at least 4 real digits must be present
+    /// so article codes are not mistaken for a position.
+    private static func pozValue(_ rawToken: String) -> String? {
+        let token = rawToken.uppercased()
+            .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        let chars = Array(token)
+        guard chars.count == 6 else { return nil }
+        var digits = ""
+        var realDigits = 0
+        for ch in chars {
+            if ch.isNumber {
+                digits.append(ch)
+                realDigits += 1
+            } else if let mapped = digitForLetter[ch] {
+                digits.append(mapped)
+            } else {
+                return nil
+            }
+        }
+        guard realDigits >= 4, digits.hasPrefix("0") else { return nil }
+        return digits
+    }
+
+    private struct AnchoredHit {
+        let hit: BinHit
+        let poz: String?
+    }
+
+    /// A new row must be anchored: a Poz. code immediately before the Bin,
+    /// or (when Poz. was not read) the Bin sitting in the Bins column band
+    /// with a quantity in the Pas. column on the same visual row.
+    /// Second-line article/name codes (C137/606, WL7133, AP25332, P30067,
+    /// SJ6702, TRC3606), the header code (C109) and route codes
+    /// (KLC2 RS05) have neither anchor, so they can never create a row;
+    /// they attach to the previous row as continuation instead.
+    private static func anchoredHits(in tokens: [String],
+                                     boxes: [TokenBox]? = nil,
+                                     binBand: ClosedRange<CGFloat>? = nil,
+                                     pasX: CGFloat? = nil) -> [AnchoredHit] {
+        binHits(in: tokens).compactMap { hit in
+            if hit.start >= 1, let poz = pozValue(tokens[hit.start - 1]) {
+                return AnchoredHit(hit: hit, poz: poz)
+            }
+            if let boxes, let binBand, let pasX,
+               hit.start < boxes.count,
+               binBand.contains(boxes[hit.start].midX) {
+                let hasPasQuantity = boxes.dropFirst(hit.end).contains { box in
+                    abs(box.midX - pasX) < 0.035
+                        && splitDashes([box.text]).contains {
+                            !isDash($0) && quantityValue($0) != nil
+                        }
+                }
+                if hasPasQuantity {
+                    return AnchoredHit(hit: hit, poz: nil)
+                }
+            }
+            return nil
+        }
+    }
+
     static func sheetCode(from lines: [String]) -> String {
         var counts: [String: Int] = [:]
         var order: [String] = []
@@ -681,17 +743,45 @@ enum OCR {
 
     private static func isFooterLine(_ tokens: [String]) -> Bool {
         guard let first = tokens.first?.uppercased() else { return true }
-        return first.hasPrefix("PIEZ") || first.hasPrefix("PAGE")
+        if first.hasPrefix("PIEZ") || first.hasPrefix("PAGE")
             || first.hasPrefix("ATLASES") || first.hasPrefix("POZ")
-            || first.hasPrefix("PIEG")
+            || first.hasPrefix("PIEG") { return true }
+        // Footer date/time, the large sheet number, or a lone handwritten
+        // number must not attach to the last row as continuation.
+        if tokens.count <= 2 {
+            let joined = tokens.joined(separator: " ")
+            if joined.range(of: "^[0-9]{2}\.[0-9]{2}\.[0-9]{4}",
+                            options: .regularExpression) != nil { return true }
+            if joined.range(of: "^[0-9]{1,2}:[0-9]{2}",
+                            options: .regularExpression) != nil { return true }
+            if tokens.allSatisfy({ $0.allSatisfy { $0.isNumber } }) { return true }
+        }
+        return false
     }
 
     static func parse(lines: [String], sheet: String) -> [RowItem] {
+        // Only when no Poz. code was read anywhere do we fall back to
+        // unanchored Bin hits; otherwise second-line codes would create
+        // false rows (sheet 12520: 20 rows read instead of 16).
+        let anyPoz = lines.contains { line in
+            line.split(whereSeparator: { $0.isWhitespace })
+                .contains { pozValue(String($0)) != nil }
+        }
         var result: [RowItem] = []
+        var seenPoz: Set<String> = []
         for (index, line) in lines.enumerated() {
             let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            let hits = binHits(in: tokens)
+            let anchored = anchoredHits(in: tokens)
+            let hits: [BinHit] = !anchored.isEmpty
+                ? anchored.map(\.hit)
+                : (anyPoz ? [] : binHits(in: tokens))
+            let pozByStart = Dictionary(uniqueKeysWithValues:
+                anchored.compactMap { a in a.poz.map { (a.hit.start, $0) } })
             for (hitIndex, hit) in hits.enumerated() {
+                if let poz = pozByStart[hit.start] {
+                    if seenPoz.contains(poz) { continue }
+                    seenPoz.insert(poz)
+                }
                 let segmentEnd = hitIndex + 1 < hits.count ? hits[hitIndex + 1].start : tokens.count
                 var parsed = parseSegment(Array(tokens[hit.end..<segmentEnd]))
                 if parsed.needsMore {
@@ -703,9 +793,11 @@ enum OCR {
                         let nextTokens = lines[j]
                             .split(whereSeparator: { $0.isWhitespace }).map(String.init)
                         if isHeaderLine(nextTokens) { continue }
-                        if !binHits(in: nextTokens).isEmpty || isFooterLine(nextTokens) { break }
-                        if let first = nextTokens.first, first.count == 6,
-                           first.hasPrefix("0"), first.allSatisfy({ $0.isNumber }) { break }
+                        // Stop at the next anchored row; a second-line code
+                        // that merely looks like a Bin is continuation.
+                        if !anchoredHits(in: nextTokens).isEmpty
+                            || isFooterLine(nextTokens) { break }
+                        if nextTokens.contains(where: { pozValue($0) != nil }) { break }
                         extra.append(contentsOf: nextTokens)
                     }
                     if !extra.isEmpty {
@@ -783,13 +875,24 @@ enum OCR {
         let clusters = rowClusters(cells)
         var pasX: CGFloat?
         var parvX: CGFloat?
+        var binsX: CGFloat?
+        var artikulsX: CGFloat?
         for cluster in clusters {
             for box in tokenBoxes(in: cluster) {
                 let word = normalizedWord(box.text)
                 if word == "PAS" { pasX = box.midX }
                 if word == "PARV" { parvX = box.midX }
+                if word == "BINS" { binsX = box.midX }
+                if word == "ARTIKULS" { artikulsX = box.midX }
             }
-            if pasX != nil && parvX != nil { break }
+            if pasX != nil && parvX != nil && binsX != nil && artikulsX != nil { break }
+        }
+        // Bins column band: a Bin token must sit here (or follow a Poz.
+        // code) to start a row. Name/article second-line codes sit in
+        // later columns, outside this band.
+        var binBand: ClosedRange<CGFloat>?
+        if let binsX, let artikulsX, artikulsX > binsX {
+            binBand = (binsX - 0.045)...(artikulsX - 0.01)
         }
         guard let pasColumnX = pasX else {
             return parse(lines: lines(from: cells), sheet: sheet)
@@ -797,23 +900,37 @@ enum OCR {
         let parvColumnX = parvX ?? (pasColumnX + 0.18)
 
         var result: [RowItem] = []
+        var seenPoz: Set<String> = []
         for (index, cluster) in clusters.enumerated() {
             let boxes = tokenBoxes(in: cluster)
             let tokens = boxes.map(\.text)
             if isHeaderLine(tokens) { continue }
-            let hits = binHits(in: tokens)
-            for hit in hits {
+            let anchored = anchoredHits(in: tokens, boxes: boxes,
+                                        binBand: binBand, pasX: pasColumnX)
+            for anchoredHit in anchored {
+                let hit = anchoredHit.hit
+                if let poz = anchoredHit.poz {
+                    if seenPoz.contains(poz) { continue }
+                    seenPoz.insert(poz)
+                }
                 let afterBin = Array(boxes.dropFirst(hit.end))
-                // Continuation cluster directly below without its own Bin:
-                // wrapped name / second article code line.
+                // Continuation clusters directly below without their own
+                // Poz.+Bin anchor: wrapped name / second article code
+                // lines. They attach to this row, never create a new one.
                 var continuation: [TokenBox] = []
-                if index + 1 < clusters.count {
-                    let nextBoxes = tokenBoxes(in: clusters[index + 1])
+                var nextIndex = index + 1
+                while nextIndex < clusters.count, nextIndex <= index + 2 {
+                    let nextBoxes = tokenBoxes(in: clusters[nextIndex])
                     let nextTokens = nextBoxes.map(\.text)
-                    if binHits(in: nextTokens).isEmpty,
-                       !isHeaderLine(nextTokens), !isFooterLine(nextTokens) {
-                        continuation = nextBoxes
+                    if isHeaderLine(nextTokens) || isFooterLine(nextTokens)
+                        || nextTokens.contains(where: { pozValue($0) != nil })
+                        || !anchoredHits(in: nextTokens, boxes: nextBoxes,
+                                         binBand: binBand,
+                                         pasX: pasColumnX).isEmpty {
+                        break
                     }
+                    continuation.append(contentsOf: nextBoxes)
+                    nextIndex += 1
                 }
                 let all = afterBin + continuation
 
