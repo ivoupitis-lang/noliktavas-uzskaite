@@ -2,6 +2,8 @@
 import SwiftUI
 import VisionKit
 import PhotosUI
+import AVFoundation
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var store: Store
@@ -14,6 +16,9 @@ struct ContentView: View {
     @State private var message: String?
     @State private var confirmClear = false
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showBarcode = false
+    @State private var scannedCode: String?
+    @State private var matchedRowID: UUID?
 
     private var visibleRows: [RowItem] {
         store.sortedRows.filter { row in
@@ -26,11 +31,37 @@ struct ContentView: View {
         }
     }
 
+    /// Normalised code comparison: ignore spaces, hyphens, dots, case.
+    private func normalizedCode(_ text: String) -> String {
+        text.uppercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// Finds a row whose article / second article code matches the
+    /// scanned barcode (exact token or contained code, min 5 chars).
+    private func matchRow(for code: String) -> RowItem? {
+        let needle = normalizedCode(code)
+        guard needle.count >= 5 else { return nil }
+        return store.sortedRows.first { row in
+            let tokens = row.article.split(whereSeparator: { $0.isWhitespace })
+                .map { normalizedCode(String($0)) }
+            if tokens.contains(needle) { return true }
+            let whole = normalizedCode(row.article)
+            if whole.contains(needle) { return true }
+            return tokens.contains { $0.count >= 5 && needle.contains($0) }
+        }
+    }
+
+    private var matchedRow: RowItem? {
+        guard let matchedRowID else { return nil }
+        return store.rows.first { $0.id == matchedRowID }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 header
                 controls
+                if let scannedCode { barcodeBanner(code: scannedCode) }
                 if store.rows.isEmpty {
                     emptyState
                 } else {
@@ -57,6 +88,28 @@ struct ContentView: View {
                     process(images: images)
                 }
                 .ignoresSafeArea()
+            }
+            .sheet(isPresented: $showBarcode) {
+                ZStack(alignment: .top) {
+                    BarcodeScanner { code in
+                        showBarcode = false
+                        if let code {
+                            scannedCode = code
+                            matchedRowID = matchRow(for: code)?.id
+                            if matchedRowID == nil { search = code }
+                        }
+                    }
+                    .ignoresSafeArea()
+                    VStack(spacing: 8) {
+                        Text("Pavērs kameru pret preces svītrkodu")
+                            .font(.headline)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                        Button("Atcelt") { showBarcode = false }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.top, 24)
+                }
             }
             .sheet(isPresented: $showManual) {
                 RowForm(title: "Pievienot manuāli", bin: "", article: "", quantity: "1", parv: "") { bin, article, qty, parv in
@@ -175,6 +228,15 @@ struct ContentView: View {
                     photoItems = []
                 }
             }
+            Button {
+                showBarcode = true
+            } label: {
+                Label("Skenēt preces svītrkodu", systemImage: "barcode.viewfinder")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.bordered)
             HStack {
                 TextField("Meklēt pēc Bin vai artikula", text: $search)
                     .textFieldStyle(.roundedBorder)
@@ -225,6 +287,8 @@ struct ContentView: View {
                     }
                 }
                 .opacity(row.done ? 0.45 : 1)
+                .listRowBackground(row.id == matchedRowID
+                                   ? Color.green.opacity(0.25) : Color.clear)
                 .contentShape(Rectangle())
                 .onTapGesture { store.toggleDone(row.id) }
                 .swipeActions(edge: .trailing) {
@@ -385,5 +449,139 @@ struct DocumentScanner: UIViewControllerRepresentable {
                                           didFailWithError error: Error) {
             onFinish([])
         }
+    }
+}
+
+
+extension ContentView {
+    @ViewBuilder
+    func barcodeBanner(code: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Svītrkods: \(code)", systemImage: "barcode")
+                    .font(.headline.monospaced())
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                } label: {
+                    Label("Kopēt", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    scannedCode = nil
+                    matchedRowID = nil
+                    if search == code { search = "" }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+            }
+            if let row = matchedRow {
+                Text("Atrasts sarakstā: Bins \(row.bin) · Paņemt ×\(row.quantity) · Lapa \(row.sheet)")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.green)
+                Text(row.article).font(.subheadline).lineLimit(3)
+                if row.done {
+                    Text("Jau atzīmēts kā paņemts ✓").foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        store.markDone(row.id)
+                    } label: {
+                        Label("Paņemts", systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("Šāds kods sarakstā nav atrasts. Kods ielikts meklēšanā — pārbaudi artikulu vai otro artikulu lapā.")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+    }
+}
+
+/// Live camera barcode scanner: EAN-13/EAN-8/UPC-E, Code 128/39,
+/// ITF, QR and other common product codes via AVFoundation metadata.
+struct BarcodeScanner: UIViewControllerRepresentable {
+    let onFinish: (String?) -> Void
+
+    func makeUIViewController(context: Context) -> BarcodeViewController {
+        let vc = BarcodeViewController()
+        vc.onFinish = onFinish
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: BarcodeViewController, context: Context) {}
+}
+
+final class BarcodeViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var onFinish: ((String?) -> Void)?
+    private let session = AVCaptureSession()
+    private var finished = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            finish(nil)
+            return
+        }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            finish(nil)
+            return
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        output.metadataObjectTypes = [.ean13, .ean8, .upce, .code128, .code39,
+                                      .code39Mod43, .code93, .itf14,
+                                      .interleaved2of5, .qr, .pdf417,
+                                      .aztec, .dataMatrix]
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        DispatchQueue.global(qos: .userInitiated).async { [session] in
+            session.startRunning()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        view.layer.sublayers?.first?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if session.isRunning {
+            DispatchQueue.global(qos: .userInitiated).async { [session] in
+                session.stopRunning()
+            }
+        }
+    }
+
+    func metadataOutput(_ output: AVCaptureMetadataOutput,
+                        didOutput metadataObjects: [AVMetadataObject],
+                        from connection: AVCaptureConnection) {
+        guard let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let code = object.stringValue, !code.isEmpty else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        finish(code)
+    }
+
+    private func finish(_ code: String?) {
+        guard !finished else { return }
+        finished = true
+        onFinish?(code)
     }
 }
