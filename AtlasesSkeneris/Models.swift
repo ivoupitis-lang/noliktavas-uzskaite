@@ -650,7 +650,7 @@ enum OCR {
         // in the name, not just consecutively:
         // "11-20002.10 TAPSKRŪVE 11-20002.10" -> "11-20002.10 TAPSKRŪVE".
         var parts: [String] = []
-        for token in tokens[..<zoneStart] where !isDash(token) {
+        for (tokenIndex, token) in tokens[..<zoneStart].enumerated() where !isDash(token) {
             // Keep the name exactly as printed: dimensions and codes carry
             // punctuation (1/2", DN15, 8x40, 11-20002.10) that must survive.
             let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ";:[]"))
@@ -662,6 +662,7 @@ enum OCR {
             // (e.g. 8100). A 5-7 digit pure number is a second article
             // code (e.g. 112781 next to MT112781) and must be kept.
             if cleaned.count == 4, cleaned.allSatisfy({ $0.isNumber }),
+               tokenIndex == zoneStart - 1,
                parts.contains(where: { isCodeToken($0) }) { continue }
             if parts.last?.uppercased() == cleaned.uppercased() { continue }
             // Drop only an exact repeat of the same code; a different
@@ -818,7 +819,8 @@ enum OCR {
 
                 // Article + exact name: everything left of Pas. column.
                 var parts: [String] = []
-                for box in all where box.midX < pasColumnX - 0.012 {
+                let continuationStart = afterBin.count
+                for (boxIndex, box) in all.enumerated() where box.midX < pasColumnX - 0.012 {
                     for token in splitDashes([box.text]) where !isDash(token) {
                         let cleaned = token.trimmingCharacters(
                             in: CharacterSet(charactersIn: ";:[]"))
@@ -827,8 +829,13 @@ enum OCR {
                               !["I", "l", "|"].contains(cleaned) else { continue }
                         if cleaned.count == 6, cleaned.hasPrefix("0"),
                            cleaned.allSatisfy({ $0.isNumber }) { continue }
-                        if cleaned.count == 4, cleaned.allSatisfy({ $0.isNumber }),
-                           parts.contains(where: { isCodeToken($0) }) { continue }
+                        // Second line often repeats the article code
+                        // (also spaced: F 026 402 125); drop exact repeats
+                        // from the continuation, keep new second codes.
+                        if boxIndex >= continuationStart,
+                           parts.contains(where: { $0.uppercased() == cleaned.uppercased() }) {
+                            continue
+                        }
                         if parts.last?.uppercased() == cleaned.uppercased() { continue }
                         if isCodeToken(cleaned),
                            parts.contains(where: { $0.uppercased() == cleaned.uppercased() }) {
@@ -854,14 +861,15 @@ enum OCR {
                     }.filter { $0.1 < tolerance }
                     return candidates.min { $0.1 < $1.1 }?.0
                 }
-                var quantity = columnValue(pasColumnX, tolerance: 0.05)
-                let parv = columnValue(parvColumnX, tolerance: 0.05) ?? ""
+                var quantity = columnValue(pasColumnX, tolerance: 0.035)
+                let parv = columnValue(parvColumnX, tolerance: 0.035) ?? ""
 
                 // Fallback to token-order parsing for anything missing.
                 if quantity == nil || parts.isEmpty {
                     let fallback = parseSegment(tokens.dropFirst(hit.end).map { $0 }
                         + continuation.map(\.text))
-                    if quantity == nil, fallback.quantityFound {
+                    if quantity == nil, fallback.quantityFound,
+                       fallback.fromDashPattern {
                         quantity = fallback.quantity
                     }
                     if parts.isEmpty, !fallback.article.isEmpty {
