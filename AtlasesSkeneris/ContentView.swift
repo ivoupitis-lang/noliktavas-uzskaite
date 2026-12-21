@@ -272,6 +272,10 @@ struct ContentView: View {
                 processing = false
                 var parts: [String] = []
                 if addedTotal > 0 { parts.append("Pievienotas \(addedTotal) pozīcijas.") }
+                let unread = store.rows.filter { $0.quantity == "?" }.count
+                if unread > 0 {
+                    parts.append("\(unread) pozīcijām daudzumu nenolasīja (rāda ?) — pārbaudi tās lapā.")
+                }
                 if duplicates > 0 { parts.append("\(duplicates) lapa(s) jau bija noskenēta(s) — izlaista(s).") }
                 if emptyPages > 0 {
                     parts.append("\(emptyPages) lapā(s) neatrada nevienu Bin — pamēģini tuvāk un taisnāk.")
@@ -288,9 +292,10 @@ struct ContentView: View {
             }
             let image = images[index]
             index += 1
-            OCR.lines(in: image) { lines in
+            OCR.cells(in: image) { cells in
+                let lines = OCR.lines(from: cells)
                 let code = OCR.sheetCode(from: lines)
-                let parsed = OCR.parse(lines: lines, sheet: code)
+                let parsed = OCR.parse(cells: cells, sheet: code)
                 if parsed.isEmpty {
                     emptyPages += 1
                     if emptySample.isEmpty { emptySample = lines }

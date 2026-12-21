@@ -140,50 +140,71 @@ final class Store: ObservableObject {
 // MARK: - OCR
 
 enum OCR {
-    /// Recognizes text lines in one image, top to bottom.
-    static func lines(in image: UIImage, completion: @escaping ([String]) -> Void) {
-        // Small gallery photos make the lone Pas. digit ("1") too tiny for
-        // Vision; upscale anything under ~2500 px on the long side.
+    struct Cell {
+        let text: String
+        let box: CGRect  // Vision normalized coordinates, origin bottom-left
+    }
+
+    /// Recognizes text cells with positions. Tries the photo as-is first;
+    /// if almost no Bin codes are found (sheet photographed sideways),
+    /// retries rotated 90 degrees both ways and keeps the best result.
+    static func cells(in image: UIImage, completion: @escaping ([Cell]) -> Void) {
         let image = upscaled(image)
+        recognize(image, orientation: cgOrientation(image.imageOrientation)) { first in
+            if binScore(first) >= 2 {
+                completion(first)
+                return
+            }
+            recognize(image, orientation: .right) { right in
+                recognize(image, orientation: .left) { left in
+                    let best = [first, right, left].max { binScore($0) < binScore($1) } ?? first
+                    completion(best)
+                }
+            }
+        }
+    }
+
+    private static func binScore(_ cells: [Cell]) -> Int {
+        var score = 0
+        for cell in cells {
+            let tokens = cell.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            score += binHits(in: tokens).count * 10
+            if tokens.contains(where: { isCodeToken($0) }) { score += 2 }
+            if isHeaderLine(tokens) { score += 5 }
+        }
+        return score
+    }
+
+    private static func recognize(_ image: UIImage,
+                                  orientation: CGImagePropertyOrientation,
+                                  completion: @escaping ([Cell]) -> Void) {
         guard let cg = image.cgImage else { completion([]); return }
         let request = VNRecognizeTextRequest { req, _ in
             let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-            // Vision returns table cells as separate observations. Cluster
-            // them into visual rows by vertical centre, then order each row
-            // left to right, so the quantity columns stay in table order
-            // (Pas. before Pārv.) instead of interleaving between rows.
-            let byY = observations.sorted { $0.boundingBox.midY > $1.boundingBox.midY }
-            var clusters: [[VNRecognizedTextObservation]] = []
-            for obs in byY {
-                if let last = clusters.last, let first = last.first {
-                    let centre = last.reduce(CGFloat(0)) { $0 + $1.boundingBox.midY } / CGFloat(last.count)
-                    let tolerance = max(CGFloat(0.009),
-                                        min(obs.boundingBox.height, first.boundingBox.height) * 0.7)
-                    if abs(obs.boundingBox.midY - centre) < tolerance {
-                        clusters[clusters.count - 1].append(obs)
-                        continue
-                    }
-                }
-                clusters.append([obs])
+            // Pick among the top candidates instead of blindly taking the
+            // first: a candidate that contains a Bin, an article code or a
+            // table header is far more likely to be the real reading.
+            let cells = observations.compactMap { obs -> Cell? in
+                let candidates = obs.topCandidates(3)
+                guard !candidates.isEmpty else { return nil }
+                let best = candidates.max { candidateScore($0) < candidateScore($1) }!
+                let text = best.string.trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : Cell(text: text, box: obs.boundingBox)
             }
-            let texts = clusters.map { cluster in
-                cluster.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
-                    .compactMap { $0.topCandidates(1).first?.string }
-                    .joined(separator: " ")
-            }.filter { !$0.isEmpty }
-            DispatchQueue.main.async { completion(texts) }
+            DispatchQueue.main.async { completion(cells) }
         }
         request.recognitionLevel = .accurate
-        // Language correction can delete a lone quantity digit ("1").
+        // Language correction can delete a lone quantity digit ("1") and
+        // rewrite product names; the sheet must be shown as printed.
         request.usesLanguageCorrection = false
-        // Table text on a full sheet is small and the Pas. column is often a
-        // single digit; the default minimum height (and even 0.008) misses it.
-        request.minimumTextHeight = 0.004
+        request.minimumTextHeight = 0.0035
+        request.customWords = ["Atlases", "Saraksts", "Artikuls", "Nosaukums",
+                               "Bins", "Pas", "Pārv", "Piegāde", "Poz"]
         let supported = (try? VNRecognizeTextRequest.supportedRecognitionLanguages(
             for: .accurate, revision: VNRecognizeTextRequest.currentRevision)) ?? []
         let preferred = ["lv-LV", "en-US"].filter { supported.contains($0) }
         request.recognitionLanguages = preferred.isEmpty ? ["en-US"] : preferred
-        let handler = VNImageRequestHandler(cgImage: cg, orientation: cgOrientation(image.imageOrientation), options: [:])
+        let handler = VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:])
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try handler.perform([request])
@@ -191,6 +212,46 @@ enum OCR {
                 DispatchQueue.main.async { completion([]) }
             }
         }
+    }
+
+    private static func candidateScore(_ candidate: VNRecognizedText) -> Float {
+        var score = candidate.confidence
+        let tokens = candidate.string.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if !binHits(in: tokens).isEmpty { score += 0.6 }
+        if tokens.contains(where: { isCodeToken($0) }) { score += 0.35 }
+        if isHeaderLine(tokens) { score += 0.3 }
+        if tokens.contains(where: { quantityValue($0) != nil }) { score += 0.08 }
+        return score
+    }
+
+    /// Clusters cells into visual rows, top to bottom, each row left to right.
+    static func rowClusters(_ cells: [Cell]) -> [[Cell]] {
+        let byY = cells.sorted { $0.box.midY > $1.box.midY }
+        var clusters: [[Cell]] = []
+        for cell in byY {
+            if let last = clusters.last, let first = last.first {
+                let centre = last.reduce(CGFloat(0)) { $0 + $1.box.midY } / CGFloat(last.count)
+                let tolerance = max(CGFloat(0.007),
+                                    min(cell.box.height, first.box.height) * 0.65)
+                if abs(cell.box.midY - centre) < tolerance {
+                    clusters[clusters.count - 1].append(cell)
+                    continue
+                }
+            }
+            clusters.append([cell])
+        }
+        return clusters.map { $0.sorted { $0.box.minX < $1.box.minX } }
+    }
+
+    static func lines(from cells: [Cell]) -> [String] {
+        rowClusters(cells)
+            .map { $0.map(\.text).joined(separator: " ") }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Recognizes text lines in one image, top to bottom.
+    static func lines(in image: UIImage, completion: @escaping ([String]) -> Void) {
+        cells(in: image) { completion(lines(from: $0)) }
     }
 
     private static func cgOrientation(_ o: UIImage.Orientation) -> CGImagePropertyOrientation {
@@ -568,18 +629,19 @@ enum OCR {
                 tailStart -= 1
             }
             if tailStart < tokens.count {
-                pas = quantityValue(tokens[tailStart])
-                zoneStart = tailStart
-                if tailStart + 1 < tokens.count, let last = tokens.last {
+                // Only the last two numbers can be Pas./Pārv.; numbers
+                // before them belong to the exact product name
+                // (e.g. "SKRŪVE 8 40 2 5" -> name keeps 8 40, Pas. 2).
+                let qtyStart = max(tailStart, tokens.count - 2)
+                pas = quantityValue(tokens[qtyStart])
+                zoneStart = qtyStart
+                if qtyStart + 1 < tokens.count, let last = tokens.last {
                     parv = quantityValue(last) ?? ""
                 }
-            } else if let last = tokens.last,
-                      let glued = splitGluedQuantity(last) {
-                // "KNIEDE1" with no dashes read: quantity glued to name.
-                pas = glued.quantity
-                tokens[tokens.count - 1] = glued.name
-                zoneStart = tokens.count
             }
+            // No dash pattern and no separate quantity: do not split a
+            // number off the name ("VENTILIS2" may be the exact name).
+            // Quantity stays "?" rather than corrupting the name.
         }
 
         // Article code + full name: everything before the quantity zone,
@@ -589,23 +651,28 @@ enum OCR {
         // "11-20002.10 TAPSKRŪVE 11-20002.10" -> "11-20002.10 TAPSKRŪVE".
         var parts: [String] = []
         for token in tokens[..<zoneStart] where !isDash(token) {
-            let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:()[]"))
+            // Keep the name exactly as printed: dimensions and codes carry
+            // punctuation (1/2", DN15, 8x40, 11-20002.10) that must survive.
+            let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ";:[]"))
             guard cleaned.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
             if isHeaderWord(cleaned) { continue }
             // A stray I/l/| here is the misread Pas. "1", not part of a name.
             if ["I", "l", "|"].contains(cleaned) { continue }
-            // A long pure number after the article code is a merged
-            // quantity/sheet number (e.g. 8100), not part of the name.
-            if cleaned.count >= 4, cleaned.allSatisfy({ $0.isNumber }),
+            // A 4-digit pure number after a code is a merged quantity
+            // (e.g. 8100). A 5-7 digit pure number is a second article
+            // code (e.g. 112781 next to MT112781) and must be kept.
+            if cleaned.count == 4, cleaned.allSatisfy({ $0.isNumber }),
                parts.contains(where: { isCodeToken($0) }) { continue }
             if parts.last?.uppercased() == cleaned.uppercased() { continue }
+            // Drop only an exact repeat of the same code; a different
+            // second article code is kept.
             if isCodeToken(cleaned),
                parts.contains(where: { $0.uppercased() == cleaned.uppercased() }) { continue }
             parts.append(cleaned)
         }
         let article = parts.joined(separator: " ")
         let codeOnly = !parts.isEmpty && parts.allSatisfy { isCodeToken($0) }
-        let needsMore = article.count < 4 || codeOnly || pas == nil
+        let needsMore = article.count < 4 || codeOnly || pas == nil || parts.count <= 2
         return Parsed(article: article, quantity: pas ?? "?", parv: parv,
                       quantityFound: pas != nil, fromDashPattern: fromDashPattern,
                       needsMore: needsMore)
@@ -647,20 +714,17 @@ enum OCR {
                             // code + name are on the following line.
                             parsed.article = extraParsed.article
                         } else if !extraParsed.article.isEmpty {
-                            // Wrapped name / code second line: append only the
-                            // tokens not already present, so a repeated
-                            // article code does not duplicate in the name.
-                            let mainCodeOnly = parsed.article
-                                .split(separator: " ").allSatisfy { isCodeToken(String($0)) }
-                            if mainCodeOnly || parsed.article.isEmpty {
-                                let existing = Set(parsed.article.uppercased()
-                                    .split(separator: " ").map(String.init))
-                                let newTokens = extraParsed.article
-                                    .split(separator: " ").map(String.init)
-                                    .filter { !existing.contains($0.uppercased()) }
-                                parsed.article = ([parsed.article] + newTokens)
-                                    .filter { !$0.isEmpty }.joined(separator: " ")
-                            }
+                            // Wrapped name / second article code on the next
+                            // line: always append tokens not already present
+                            // (exact repeats only are dropped), so the full
+                            // printed name and both codes survive.
+                            let existing = Set(parsed.article.uppercased()
+                                .split(separator: " ").map(String.init))
+                            let newTokens = extraParsed.article
+                                .split(separator: " ").map(String.init)
+                                .filter { !existing.contains($0.uppercased()) }
+                            parsed.article = ([parsed.article] + newTokens)
+                                .filter { !$0.isEmpty }.joined(separator: " ")
                         }
                         if !parsed.quantityFound {
                             // Only take Pas. from the extra line when it has
@@ -682,4 +746,139 @@ enum OCR {
         }
         return result
     }
+    // MARK: - Column-aware parsing
+
+    private struct TokenBox {
+        let text: String
+        let midX: CGFloat
+        let midY: CGFloat
+    }
+
+    private static func tokenBoxes(in cluster: [Cell]) -> [TokenBox] {
+        var out: [TokenBox] = []
+        for cell in cluster {
+            let tokens = cell.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !tokens.isEmpty else { continue }
+            // Estimate each token's x inside its cell by character share.
+            let totalChars = max(cell.text.count, 1)
+            var offset = 0
+            for token in tokens {
+                let startShare = CGFloat(offset) / CGFloat(totalChars)
+                let widthShare = CGFloat(token.count) / CGFloat(totalChars)
+                let midX = cell.box.minX + cell.box.width * (startShare + widthShare / 2)
+                out.append(TokenBox(text: token, midX: midX, midY: cell.box.midY))
+                offset += token.count + 1
+            }
+        }
+        return out.sorted { $0.midX < $1.midX }
+    }
+
+    /// Parses using table column positions from the header row
+    /// (Pas. / Pārv. x positions), so quantity is read from its own
+    /// column, the full name and both article codes are kept, and
+    /// numbers inside the name are never taken as quantity.
+    /// Falls back to the line parser when no header is found.
+    static func parse(cells: [Cell], sheet: String) -> [RowItem] {
+        let clusters = rowClusters(cells)
+        var pasX: CGFloat?
+        var parvX: CGFloat?
+        for cluster in clusters {
+            for box in tokenBoxes(in: cluster) {
+                let word = normalizedWord(box.text)
+                if word == "PAS" { pasX = box.midX }
+                if word == "PARV" { parvX = box.midX }
+            }
+            if pasX != nil && parvX != nil { break }
+        }
+        guard let pasColumnX = pasX else {
+            return parse(lines: lines(from: cells), sheet: sheet)
+        }
+        let parvColumnX = parvX ?? (pasColumnX + 0.18)
+
+        var result: [RowItem] = []
+        for (index, cluster) in clusters.enumerated() {
+            let boxes = tokenBoxes(in: cluster)
+            let tokens = boxes.map(\.text)
+            if isHeaderLine(tokens) { continue }
+            let hits = binHits(in: tokens)
+            for hit in hits {
+                let afterBin = Array(boxes.dropFirst(hit.end))
+                // Continuation cluster directly below without its own Bin:
+                // wrapped name / second article code line.
+                var continuation: [TokenBox] = []
+                if index + 1 < clusters.count {
+                    let nextBoxes = tokenBoxes(in: clusters[index + 1])
+                    let nextTokens = nextBoxes.map(\.text)
+                    if binHits(in: nextTokens).isEmpty,
+                       !isHeaderLine(nextTokens), !isFooterLine(nextTokens) {
+                        continuation = nextBoxes
+                    }
+                }
+                let all = afterBin + continuation
+
+                // Article + exact name: everything left of Pas. column.
+                var parts: [String] = []
+                for box in all where box.midX < pasColumnX - 0.012 {
+                    for token in splitDashes([box.text]) where !isDash(token) {
+                        let cleaned = token.trimmingCharacters(
+                            in: CharacterSet(charactersIn: ";:[]"))
+                        guard cleaned.contains(where: { $0.isLetter || $0.isNumber }),
+                              !isHeaderWord(cleaned),
+                              !["I", "l", "|"].contains(cleaned) else { continue }
+                        if cleaned.count == 6, cleaned.hasPrefix("0"),
+                           cleaned.allSatisfy({ $0.isNumber }) { continue }
+                        if cleaned.count == 4, cleaned.allSatisfy({ $0.isNumber }),
+                           parts.contains(where: { isCodeToken($0) }) { continue }
+                        if parts.last?.uppercased() == cleaned.uppercased() { continue }
+                        if isCodeToken(cleaned),
+                           parts.contains(where: { $0.uppercased() == cleaned.uppercased() }) {
+                            continue
+                        }
+                        parts.append(cleaned)
+                    }
+                }
+
+                // Quantity: token nearest the Pas. column centre.
+                func columnValue(_ columnX: CGFloat, tolerance: CGFloat) -> String? {
+                    let candidates = all.compactMap { box -> (String, CGFloat)? in
+                        for token in splitDashes([box.text]) where !isDash(token) {
+                            if let value = quantityValue(token) {
+                                return (value, abs(box.midX - columnX))
+                            }
+                            if let glued = splitGluedQuantity(token),
+                               abs(box.midX - columnX) < tolerance {
+                                return (glued.quantity, abs(box.midX - columnX))
+                            }
+                        }
+                        return nil
+                    }.filter { $0.1 < tolerance }
+                    return candidates.min { $0.1 < $1.1 }?.0
+                }
+                var quantity = columnValue(pasColumnX, tolerance: 0.05)
+                let parv = columnValue(parvColumnX, tolerance: 0.05) ?? ""
+
+                // Fallback to token-order parsing for anything missing.
+                if quantity == nil || parts.isEmpty {
+                    let fallback = parseSegment(tokens.dropFirst(hit.end).map { $0 }
+                        + continuation.map(\.text))
+                    if quantity == nil, fallback.quantityFound {
+                        quantity = fallback.quantity
+                    }
+                    if parts.isEmpty, !fallback.article.isEmpty {
+                        parts = fallback.article.split(separator: " ").map(String.init)
+                    }
+                }
+
+                result.append(RowItem(
+                    bin: hit.bin,
+                    article: parts.joined(separator: " "),
+                    quantity: quantity ?? "?",
+                    parvQuantity: parv,
+                    sheet: sheet))
+            }
+        }
+        // If column parsing found nothing, the line parser may still work.
+        return result.isEmpty ? parse(lines: lines(from: cells), sheet: sheet) : result
+    }
+
 }
