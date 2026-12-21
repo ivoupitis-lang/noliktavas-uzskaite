@@ -754,7 +754,7 @@ enum OCR {
         // number must not attach to the last row as continuation.
         if tokens.count <= 2 {
             let joined = tokens.joined(separator: " ")
-            if joined.range(of: "^[0-9]{2}\.[0-9]{2}\.[0-9]{4}",
+            if joined.range(of: "^[0-9]{2}\\.[0-9]{2}\\.[0-9]{4}",
                             options: .regularExpression) != nil { return true }
             if joined.range(of: "^[0-9]{1,2}:[0-9]{2}",
                             options: .regularExpression) != nil { return true }
